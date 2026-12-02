@@ -3,13 +3,14 @@
 //! Loads configuration from `config.yaml`, environment variables, and default values.
 
 use figment::Figment;
-use serde::Deserialize;
+use figment::providers::{Env, Format, Serialized, Yaml};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use tracing::info;
 
 /// Main application configuration
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AppConfig {
     /// Server configuration
     pub server: ServerConfig,
@@ -22,7 +23,7 @@ pub struct AppConfig {
 }
 
 /// Server configuration
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ServerConfig {
     #[serde(default = "default_listen_host")]
     pub listen_host: String,
@@ -31,7 +32,7 @@ pub struct ServerConfig {
 }
 
 /// GitHub webhook configuration
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GithubConfig {
     /// Secret token for webhook validation (REQUIRED in production)
     pub secret_token: String,
@@ -44,7 +45,7 @@ pub struct GithubConfig {
 }
 
 /// Pipeline runner configuration
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RunnerConfig {
     /// Maximum number of concurrent pipeline runs
     #[serde(default = "default_max_concurrent")]
@@ -59,7 +60,7 @@ pub struct RunnerConfig {
 }
 
 /// Pipeline configuration for a specific project or pattern
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineConfig {
     /// Build command(s) to run
     pub commands: Vec<String>,
@@ -75,6 +76,23 @@ pub struct PipelineConfig {
     /// Additional git clone arguments
     #[serde(default)]
     pub clone_args: Vec<String>,
+}
+
+impl PipelineConfig {
+    /// Build a default execution config from the stages selected by the builder.
+    pub fn for_pipeline(pipeline: &crate::pipeline::Pipeline) -> Self {
+        Self {
+            commands: pipeline
+                .steps
+                .iter()
+                .map(|step| step.command.clone())
+                .collect(),
+            environment: HashMap::new(),
+            timeout: 0,
+            clone: true,
+            clone_args: Vec::new(),
+        }
+    }
 }
 
 fn default_listen_host() -> String {
@@ -102,16 +120,6 @@ impl Default for ServerConfig {
         Self {
             listen_host: default_listen_host(),
             listen_port: default_listen_port(),
-        }
-    }
-}
-
-impl Default for GithubConfig {
-    fn default() -> Self {
-        Self {
-            secret_token: String::new(),
-            allowed_repos: Vec::new(),
-            allowed_events: Vec::new(),
         }
     }
 }
@@ -145,18 +153,19 @@ impl AppConfig {
     /// 1. Environment variables (SWIFTCOMMERCE_* prefix)
     /// 2. config.yaml
     /// 3. Hardcoded defaults
+    #[allow(clippy::result_large_err)]
     pub fn load() -> figment::Result<Self> {
-        let mut figment = Figment::from(AppConfig::default());
+        let mut figment = Figment::from(Serialized::defaults(AppConfig::default()));
 
         // Load config file if it exists
         let config_path = PathBuf::from("config.yaml");
         if config_path.exists() {
             info!("Loading configuration from config.yaml");
-            figment = figment.merge(figment::providers::Yaml::file(&config_path));
+            figment = figment.merge(Yaml::file(&config_path));
         }
 
         // Load from environment variables with SWIFTCOMMERCE_ prefix
-        figment = figment.merge(figment::providers::Env::prefixed("SWIFTCOMMERCE_"));
+        figment = figment.merge(Env::prefixed("SWIFTCOMMERCE_"));
 
         figment.extract()
     }
@@ -164,12 +173,16 @@ impl AppConfig {
     /// Check if a given event and repo combination is allowed
     pub fn is_event_allowed(&self, event: &str, repo: &str) -> bool {
         // Check repo filter
-        if !self.github.allowed_repos.is_empty() && !self.github.allowed_repos.iter().any(|r| r == repo) {
+        if !self.github.allowed_repos.is_empty()
+            && !self.github.allowed_repos.iter().any(|r| r == repo)
+        {
             return false;
         }
 
         // Check event filter
-        if !self.github.allowed_events.is_empty() && !self.github.allowed_events.iter().any(|e| e == event) {
+        if !self.github.allowed_events.is_empty()
+            && !self.github.allowed_events.iter().any(|e| e == event)
+        {
             return false;
         }
 
@@ -181,7 +194,7 @@ impl AppConfig {
         self.runner.pipelines.get(repo).or_else(|| {
             // Try pattern matching on repo name (e.g., "myproject-*")
             self.runner.pipelines.iter().find_map(|(key, config)| {
-                if key.contains('*') && repo.starts_with(key.replace('*', "")) {
+                if key.contains('*') && repo.starts_with(&key.replace('*', "")) {
                     Some(config)
                 } else {
                     None

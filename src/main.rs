@@ -14,7 +14,7 @@ pub mod util;
 pub mod webhook;
 
 use axum::Router;
-use config::{AppConfig, ServerConfig, RunnerConfig};
+use config::AppConfig;
 use runner::TaskManager;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -33,9 +33,8 @@ async fn main() {
     // Initialize tracing
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                tracing_subscriber::EnvFilter::new("info")
-            }),
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .pretty()
         .init();
@@ -49,18 +48,40 @@ async fn main() {
         }
     };
 
+    if config.github.secret_token.trim().is_empty() {
+        error!("GitHub webhook secret is required; refusing to accept unsigned webhooks");
+        std::process::exit(1);
+    }
+
     info!("Configuration loaded");
-    info!("  Server: {}:{}", config.server.listen_host, config.server.listen_port);
-    info!("  GitHub webhook secret: {}", if config.github.secret_token.is_empty() { "(not set)" } else { "(set)" });
-    info!("  Max concurrent pipelines: {}", config.runner.max_concurrent);
+    info!(
+        "  Server: {}:{}",
+        config.server.listen_host, config.server.listen_port
+    );
+    info!(
+        "  GitHub webhook secret: {}",
+        if config.github.secret_token.is_empty() {
+            "(not set)"
+        } else {
+            "(set)"
+        }
+    );
+    info!(
+        "  Max concurrent pipelines: {}",
+        config.runner.max_concurrent
+    );
 
     // Initialize pipeline storage
     let storage = Arc::new(storage::PipelineStorage::new(&config.storage_dir));
-    info!("Pipeline storage initialized at: {}", config.storage_dir);
+    info!(
+        "Pipeline storage initialized at: {}",
+        config.storage_dir.display()
+    );
 
     // Initialize pipeline executor
-    let executor = Arc::new(runner::executor::PipelineExecutor::new(
+    let executor = Arc::new(runner::executor::PipelineExecutor::with_default_timeout(
         config.runner.work_dir.clone(),
+        config.runner.default_timeout,
     ));
     info!("Pipeline executor configured");
 
@@ -82,7 +103,10 @@ async fn main() {
     let app = build_router(app_state);
 
     // Start the server
-    let addr = format!("{}:{}", config.server.listen_host, config.server.listen_port);
+    let addr = format!(
+        "{}:{}",
+        config.server.listen_host, config.server.listen_port
+    );
     let listener = match TcpListener::bind(&addr).await {
         Ok(l) => l,
         Err(e) => {
@@ -92,7 +116,10 @@ async fn main() {
     };
 
     info!("SwiftCommerce CI Server Runner listening on {}", addr);
-    info!("Webhook URL: http://{}:{}/api/v1/webhooks/github", config.server.listen_host, config.server.listen_port);
+    info!(
+        "Webhook URL: http://{}:{}/api/v1/webhooks/github",
+        config.server.listen_host, config.server.listen_port
+    );
 
     if let Err(e) = axum::serve(listener, app).await {
         error!("Server error: {}", e);
@@ -127,6 +154,9 @@ fn build_router(state: AppState) -> Router {
             axum::routing::get(handlers::get_pipeline_logs),
         )
         // Serve static pipeline logs as text
-        .route("/logs/{id}", axum::routing::get(handlers::serve_pipeline_logs))
+        .route(
+            "/logs/{id}",
+            axum::routing::get(handlers::serve_pipeline_logs),
+        )
         .with_state(state)
 }

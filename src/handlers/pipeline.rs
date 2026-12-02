@@ -1,10 +1,10 @@
 //! Pipeline management handlers.
 
-use crate::config::AppState;
+use crate::AppState;
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use serde_json::json;
 
 /// List all pipelines
@@ -22,10 +22,13 @@ pub async fn get_pipeline_status(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.storage.get_pipeline(&id) {
-        Some(pipeline) => Json(json!({
-            "status": "ok",
-            "pipeline": pipeline,
-        })),
+        Some(pipeline) => (
+            StatusCode::OK,
+            Json(json!({
+                "status": "ok",
+                "pipeline": pipeline,
+            })),
+        ),
         None => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "Pipeline not found" })),
@@ -39,13 +42,11 @@ pub async fn stop_pipeline(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
     match state.storage.stop_pipeline(&id) {
-        Ok(()) => {
-            Json(json!({ "status": "canceled", "pipeline_id": id }))
-        }
-        Err(e) => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": e })),
+        Ok(()) => (
+            StatusCode::OK,
+            Json(json!({ "status": "canceled", "pipeline_id": id })),
         ),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))),
     }
 }
 
@@ -68,10 +69,10 @@ pub async fn serve_pipeline_logs(
 ) -> impl IntoResponse {
     let logs = state.storage.get_pipeline_logs(&id);
     let content = logs.join("\n---\n\n");
-    
+
     Response::builder()
         .status(StatusCode::OK)
         .header("Content-Type", "text/plain")
-        .body(axum::http::Body::from(content))
+        .body(axum::body::Body::from(content))
         .unwrap()
 }

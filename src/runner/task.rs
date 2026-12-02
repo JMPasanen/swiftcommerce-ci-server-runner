@@ -1,108 +1,137 @@
 //! Pipeline execution task management.
 
 use super::executor::PipelineExecutor;
+use crate::config::PipelineConfig;
 use crate::pipeline::models::*;
 use crate::storage::PipelineStorage;
 use std::sync::Arc;
-use tokio::sync::Mutex;
-use tracing::{error, info, warn};
+use tokio::sync::{Mutex, Semaphore};
+use tokio::task::JoinHandle;
+use tracing::{error, info};
+
+type ActiveTasks = Arc<Mutex<Vec<(String, JoinHandle<()>)>>>;
 
 /// Manages concurrent pipeline execution tasks.
 pub struct TaskManager {
-    active_tasks: Arc<Mutex<Vec<(String, tokio::task::JoinHandle<()>)>>>,
+    active_tasks: ActiveTasks,
     executor: Arc<PipelineExecutor>,
     storage: Arc<PipelineStorage>,
-    max_concurrent: usize,
+    semaphore: Arc<Semaphore>,
 }
 
 impl TaskManager {
-    pub fn new(executor: Arc<PipelineExecutor>, storage: Arc<PipelineStorage>, max_concurrent: usize) -> Self {
+    pub fn new(
+        executor: Arc<PipelineExecutor>,
+        storage: Arc<PipelineStorage>,
+        max_concurrent: usize,
+    ) -> Self {
         Self {
             active_tasks: Arc::new(Mutex::new(Vec::new())),
             executor,
             storage,
-            max_concurrent,
+            semaphore: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
     }
 
-    /// Submit a pipeline for execution.
-    ///
-    /// If the maximum number of concurrent tasks has been reached,
-    /// the pipeline is queued in storage.
-    pub async fn submit(&self, mut pipeline: Pipeline) {
+    /// Submit a pipeline. A semaphore keeps execution bounded while tasks that
+    /// cannot start immediately remain visible as queued in storage.
+    pub async fn submit(&self, mut pipeline: Pipeline, config: PipelineConfig) {
         let pipeline_id = pipeline.id.clone();
-        let max_concurrent = self.max_concurrent;
-
-        // Move the pipeline to the executor's work directory
         let work_dir = self.executor.create_work_dir(&pipeline_id);
         pipeline.work_dir = work_dir.to_string_lossy().to_string();
-        self.storage.save_pipeline(&pipeline);
-
-        // Check if we have room for a new task
-        let mut active = self.active_tasks.lock().await;
-        if active.len() >= max_concurrent {
-            info!(
-                "Max concurrent tasks ({}) reached, queuing pipeline {}",
-                max_concurrent, pipeline_id
-            );
+        if self.semaphore.available_permits() == 0 {
             pipeline.status = PipelineStatus::Queued;
-            self.storage.update_pipeline(&pipeline);
-            return;
         }
-
-        info!("Submitting pipeline {} for execution (slot {}/{})", pipeline_id, active.len() + 1, max_concurrent);
-        pipeline.status = PipelineStatus::Running;
-        pipeline.start();
-        self.storage.update_pipeline(&pipeline);
+        self.storage.save_pipeline(&pipeline);
 
         let executor = self.executor.clone();
         let storage = self.storage.clone();
-        let task_manager = self.active_tasks.clone();
-
+        let semaphore = self.semaphore.clone();
+        let task_id = pipeline_id.clone();
         let handle = tokio::spawn(async move {
-            info!("Running pipeline {}", pipeline_id);
-            
-            // Clone the pipeline for logging
-            let pipeline_id_clone = pipeline_id.clone();
-            
-            // Execute the pipeline
-            match executor.execute(&pipeline).await {
-                Ok(result) => {
-                    info!("Pipeline {} completed with status: {:?}", pipeline_id_clone, result);
-                    if result {
-                        storage.update_pipeline_with_fn(&pipeline_id_clone, |p| {
-                            p.success();
-                        });
-                    } else {
-                        storage.update_pipeline_with_fn(&pipeline_id_clone, |p| {
-                            p.fail("Pipeline step failed".to_string());
-                        });
-                    }
-                }
-                Err(e) => {
-                    error!("Pipeline {} failed with error: {}", pipeline_id_clone, e);
-                    storage.update_pipeline_with_fn(&pipeline_id_clone, |p| {
-                        p.fail(e);
+            let permit = match semaphore.acquire_owned().await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    storage.update_pipeline_with_fn(&task_id, |stored| {
+                        stored.error(format!("Pipeline executor stopped: {error}"));
                     });
+                    return;
+                }
+            };
+
+            let Some(mut stored_pipeline) = storage.get_pipeline(&task_id) else {
+                return;
+            };
+            if stored_pipeline.status == PipelineStatus::Canceled {
+                return;
+            }
+            stored_pipeline.start();
+            storage.save_pipeline(&stored_pipeline);
+
+            info!("Running pipeline {task_id}");
+            match executor.execute_with_steps(&stored_pipeline, &config).await {
+                Ok(updated_steps) => {
+                    for (index, step) in updated_steps.into_iter().enumerate() {
+                        if let Some(stored_step) = stored_pipeline.steps.get_mut(index) {
+                            *stored_step = step;
+                        }
+                    }
+                    if stored_pipeline
+                        .steps
+                        .iter()
+                        .all(|step| step.status == PipelineStatus::Success)
+                    {
+                        stored_pipeline.success();
+                        info!("Pipeline {task_id} completed successfully");
+                    } else {
+                        let failure = stored_pipeline
+                            .steps
+                            .iter()
+                            .find(|step| step.status == PipelineStatus::Failed)
+                            .map(|step| {
+                                format!(
+                                    "Pipeline failed at step '{}' (exit code {})",
+                                    step.name,
+                                    step.exit_code.unwrap_or(-1)
+                                )
+                            })
+                            .unwrap_or_else(|| "Pipeline did not complete all steps".to_string());
+                        stored_pipeline.fail(failure);
+                        error!("Pipeline {task_id} failed");
+                    }
+                    storage.save_pipeline(&stored_pipeline);
+                }
+                Err(error) => {
+                    error!("Pipeline {task_id} execution error: {error}");
+                    stored_pipeline.error(error);
+                    storage.save_pipeline(&stored_pipeline);
                 }
             }
 
-            // Clean up active tasks
-            let mut tasks = task_manager.lock().await;
-            tasks.retain(|(id, _)| id != &pipeline_id_clone);
+            drop(permit);
         });
 
+        let mut active = self.active_tasks.lock().await;
+        active.retain(|(_, active_handle)| !active_handle.is_finished());
         active.push((pipeline_id, handle));
     }
 
-    /// Stop a running pipeline
+    /// Stop a running pipeline. Aborting the async executor drops its child
+    /// command future; storage records the terminal canceled state first.
     pub async fn stop(&self, pipeline_id: &str) -> Result<(), String> {
-        self.storage.stop_pipeline(pipeline_id)
+        self.storage.stop_pipeline(pipeline_id)?;
+        let active = self.active_tasks.lock().await;
+        if let Some((_, handle)) = active.iter().find(|(id, _)| id == pipeline_id) {
+            handle.abort();
+        }
+        Ok(())
     }
 
-    /// Clean up completed/failed tasks from the active list
+    /// Remove completed tasks from the active list.
     pub async fn cleanup(&self) {
-        let mut active = self.active_tasks.lock().await;
-        active.retain(|(_, handle)| !handle.is_finished());
+        self.active_tasks
+            .lock()
+            .await
+            .retain(|(_, handle)| !handle.is_finished());
     }
 }

@@ -1,7 +1,7 @@
 //! Pipeline definitions and models.
 
-pub mod models;
 pub mod builder;
+pub mod models;
 
-pub use models::*;
 pub use builder::*;
+pub use models::*;

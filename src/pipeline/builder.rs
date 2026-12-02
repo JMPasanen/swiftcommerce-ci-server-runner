@@ -2,7 +2,6 @@
 
 use super::models::*;
 use crate::config::PipelineConfig;
-use std::path::PathBuf;
 
 /// Builder for Swift project pipelines
 pub struct SwiftPipelineBuilder;
@@ -14,7 +13,15 @@ impl SwiftPipelineBuilder {
     }
 
     /// Build a pipeline with default Swift steps (build, test)
-    pub fn build(&self, repo: String, git_ref: String, commit_sha: String, commit_message: String, author: String, trigger: PipelineTrigger) -> Pipeline {
+    pub fn build(
+        &self,
+        repo: String,
+        git_ref: String,
+        commit_sha: String,
+        commit_message: String,
+        author: String,
+        trigger: PipelineTrigger,
+    ) -> Pipeline {
         let steps = vec![
             PipelineStep {
                 name: "Build".to_string(),
@@ -47,6 +54,7 @@ impl SwiftPipelineBuilder {
     }
 
     /// Build a pipeline with custom steps from configuration
+    #[allow(clippy::too_many_arguments)]
     pub fn build_with_config(
         &self,
         repo: String,
@@ -83,6 +91,12 @@ impl SwiftPipelineBuilder {
     }
 }
 
+impl Default for SwiftPipelineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Builder for Docker project pipelines
 pub struct DockerPipelineBuilder;
 
@@ -93,7 +107,15 @@ impl DockerPipelineBuilder {
     }
 
     /// Build a pipeline with Docker build + run steps
-    pub fn build(&self, repo: String, git_ref: String, commit_sha: String, commit_message: String, author: String, trigger: PipelineTrigger) -> Pipeline {
+    pub fn build(
+        &self,
+        repo: String,
+        git_ref: String,
+        commit_sha: String,
+        commit_message: String,
+        author: String,
+        trigger: PipelineTrigger,
+    ) -> Pipeline {
         let steps = vec![
             PipelineStep {
                 name: "Docker Build".to_string(),
@@ -126,6 +148,12 @@ impl DockerPipelineBuilder {
     }
 }
 
+impl Default for DockerPipelineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Builder for Docker + Swift combined pipelines
 pub struct DockerSwiftPipelineBuilder;
 
@@ -136,7 +164,15 @@ impl DockerSwiftPipelineBuilder {
     }
 
     /// Build a pipeline with Swift build/test + Docker build/run steps
-    pub fn build(&self, repo: String, git_ref: String, commit_sha: String, commit_message: String, author: String, trigger: PipelineTrigger) -> Pipeline {
+    pub fn build(
+        &self,
+        repo: String,
+        git_ref: String,
+        commit_sha: String,
+        commit_message: String,
+        author: String,
+        trigger: PipelineTrigger,
+    ) -> Pipeline {
         let steps = vec![
             PipelineStep {
                 name: "Swift Build".to_string(),
@@ -185,6 +221,12 @@ impl DockerSwiftPipelineBuilder {
     }
 }
 
+impl Default for DockerSwiftPipelineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Generic pipeline builder that selects the right builder based on repository
 pub struct PipelineBuilder;
 
@@ -217,7 +259,15 @@ impl PipelineBuilder {
     ) -> Pipeline {
         let builder = Self::choose(&repo, config);
         match config {
-            Some(cfg) => builder.build_with_config(repo, git_ref, commit_sha, commit_message, author, trigger, cfg),
+            Some(cfg) => builder.build_with_config(
+                repo,
+                git_ref,
+                commit_sha,
+                commit_message,
+                author,
+                trigger,
+                cfg,
+            ),
             None => builder.build(repo, git_ref, commit_sha, commit_message, author, trigger),
         }
     }
@@ -235,6 +285,7 @@ pub trait PipelineBuilderTrait {
         trigger: PipelineTrigger,
     ) -> Pipeline;
 
+    #[allow(clippy::too_many_arguments)]
     fn build_with_config(
         &self,
         repo: String,
@@ -257,7 +308,15 @@ impl PipelineBuilderTrait for SwiftPipelineBuilder {
         author: String,
         trigger: PipelineTrigger,
     ) -> Pipeline {
-        Self::build(self, repo, git_ref, commit_sha, commit_message, author, trigger)
+        Self::build(
+            self,
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+        )
     }
 
     fn build_with_config(
@@ -270,7 +329,15 @@ impl PipelineBuilderTrait for SwiftPipelineBuilder {
         trigger: PipelineTrigger,
         config: &PipelineConfig,
     ) -> Pipeline {
-        Self::build_with_config(self, repo, git_ref, commit_sha, commit_message, author, trigger, config)
+        SwiftPipelineBuilder::new().build_with_config(
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+            config,
+        )
     }
 }
 
@@ -284,7 +351,15 @@ impl PipelineBuilderTrait for DockerPipelineBuilder {
         author: String,
         trigger: PipelineTrigger,
     ) -> Pipeline {
-        Self::build(self, repo, git_ref, commit_sha, commit_message, author, trigger)
+        Self::build(
+            self,
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+        )
     }
 
     fn build_with_config(
@@ -297,7 +372,15 @@ impl PipelineBuilderTrait for DockerPipelineBuilder {
         trigger: PipelineTrigger,
         config: &PipelineConfig,
     ) -> Pipeline {
-        Self::build_with_config(self, repo, git_ref, commit_sha, commit_message, author, trigger, config)
+        SwiftPipelineBuilder::new().build_with_config(
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+            config,
+        )
     }
 }
 
@@ -311,7 +394,15 @@ impl PipelineBuilderTrait for DockerSwiftPipelineBuilder {
         author: String,
         trigger: PipelineTrigger,
     ) -> Pipeline {
-        Self::build(self, repo, git_ref, commit_sha, commit_message, author, trigger)
+        Self::build(
+            self,
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+        )
     }
 
     fn build_with_config(
@@ -324,7 +415,15 @@ impl PipelineBuilderTrait for DockerSwiftPipelineBuilder {
         trigger: PipelineTrigger,
         config: &PipelineConfig,
     ) -> Pipeline {
-        Self::build_with_config(self, repo, git_ref, commit_sha, commit_message, author, trigger, config)
+        SwiftPipelineBuilder::new().build_with_config(
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+            config,
+        )
     }
 }
 
@@ -334,15 +433,21 @@ struct ConfigDrivenBuilder;
 impl PipelineBuilderTrait for ConfigDrivenBuilder {
     fn build(
         &self,
-        _repo: String,
-        _git_ref: String,
-        _commit_sha: String,
-        _commit_message: String,
-        _author: String,
-        _trigger: PipelineTrigger,
+        repo: String,
+        git_ref: String,
+        commit_sha: String,
+        commit_message: String,
+        author: String,
+        trigger: PipelineTrigger,
     ) -> Pipeline {
-        // This builder requires config; should not be called without config
-        panic!("ConfigDrivenBuilder requires a PipelineConfig")
+        SwiftPipelineBuilder::new().build(
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+        )
     }
 
     fn build_with_config(
@@ -355,6 +460,14 @@ impl PipelineBuilderTrait for ConfigDrivenBuilder {
         trigger: PipelineTrigger,
         config: &PipelineConfig,
     ) -> Pipeline {
-        SwiftPipelineBuilder::new().build_with_config(repo, git_ref, commit_sha, commit_message, author, trigger, config)
+        SwiftPipelineBuilder::new().build_with_config(
+            repo,
+            git_ref,
+            commit_sha,
+            commit_message,
+            author,
+            trigger,
+            config,
+        )
     }
 }

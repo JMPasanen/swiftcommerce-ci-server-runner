@@ -3,8 +3,7 @@
 use super::models::*;
 use crate::config::AppConfig;
 use crate::pipeline::{Pipeline, PipelineBuilder, PipelineTrigger};
-use crate::util;
-use tracing::{error, info};
+use tracing::info;
 
 /// Process a webhook event and create a pipeline if appropriate.
 ///
@@ -24,12 +23,9 @@ pub fn process_webhook(
     }
 
     // Extract context from the webhook event
-    let ctx = event.extract_context().ok_or_else(|| {
-        format!(
-            "Could not extract context from {} event",
-            event.event_type
-        )
-    })?;
+    let ctx = event
+        .extract_context()
+        .ok_or_else(|| format!("Could not extract context from {} event", event.event_type))?;
 
     info!(
         "Processing {} event for {} ({}) from {} delivery={}",

@@ -1,7 +1,6 @@
 //! GitHub webhook payload models.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 
 /// A GitHub webhook event (generic)
 #[derive(Debug, Deserialize, Clone)]
@@ -23,6 +22,7 @@ pub struct PushPayload {
     /// The repository
     pub repository: Repository,
     /// The pushed branch/ref
+    #[serde(rename = "ref")]
     pub ref_str: String,
     /// The head commit
     pub head_commit: Commit,
@@ -71,6 +71,7 @@ pub struct PullRequest {
 #[derive(Debug, Deserialize, Clone)]
 pub struct GitRef {
     /// Branch or tag name
+    #[serde(rename = "ref")]
     pub ref_str: String,
     /// Commit SHA
     pub sha: String,
@@ -98,7 +99,7 @@ pub struct Repository {
 }
 
 /// Repository owner
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, Serialize)]
 pub struct Owner {
     /// Login name
     pub login: String,
@@ -160,9 +161,13 @@ pub struct WebhookContext {
 
 impl WebhookEvent {
     /// Parse a GitHub webhook event from raw bytes
-    pub fn parse(event_type: &str, delivery_id: &str, payload: &[u8]) -> Result<Self, serde_json::Error> {
+    pub fn parse(
+        event_type: &str,
+        delivery_id: &str,
+        payload: &[u8],
+    ) -> Result<Self, serde_json::Error> {
         let payload_value: serde_json::Value = serde_json::from_slice(payload)?;
-        
+
         Ok(Self {
             event_type: event_type.to_string(),
             delivery_id: delivery_id.to_string(),
@@ -191,9 +196,7 @@ impl WebhookEvent {
     /// Extract a webhook context from this event
     pub fn extract_context(&self) -> Option<WebhookContext> {
         let repo = match &self.payload["repository"] {
-            serde_json::Value::Object(map) => {
-                map.get("full_name")?.as_str()?.to_string()
-            }
+            serde_json::Value::Object(map) => map.get("full_name")?.as_str()?.to_string(),
             _ => return None,
         };
 

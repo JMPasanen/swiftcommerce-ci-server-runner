@@ -1,12 +1,12 @@
 //! Health check handler.
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::Json;
 use serde_json::json;
 
-use crate::config::AppState;
+use crate::AppState;
 
 /// Health check endpoint
 pub async fn health_check(State(_state): State<AppState>) -> impl IntoResponse {

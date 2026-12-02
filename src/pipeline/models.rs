@@ -1,7 +1,14 @@
 //! Pipeline models representing builds, steps, and status.
 
 use serde::{Deserialize, Serialize};
-use std::time::SystemTime;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unix_timestamp_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 
 /// Status of a pipeline run
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -70,6 +77,7 @@ pub struct Pipeline {
 
 impl Pipeline {
     /// Create a new pending pipeline
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         id: String,
         repo: String,
@@ -90,10 +98,7 @@ impl Pipeline {
             trigger,
             status: PipelineStatus::Pending,
             steps,
-            created_at: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
+            created_at: unix_timestamp_secs(),
             started_at: None,
             finished_at: None,
             work_dir: String::new(),
@@ -104,47 +109,27 @@ impl Pipeline {
     /// Mark the pipeline as running
     pub fn start(&mut self) {
         self.status = PipelineStatus::Running;
-        self.started_at = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        self.started_at = Some(unix_timestamp_secs());
     }
 
     /// Mark the pipeline as successful
     pub fn success(&mut self) {
         self.status = PipelineStatus::Success;
-        self.finished_at = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        self.finished_at = Some(unix_timestamp_secs());
     }
 
     /// Mark the pipeline as failed with an error message
     pub fn fail(&mut self, error: String) {
         self.status = PipelineStatus::Failed;
         self.error_message = Some(error);
-        self.finished_at = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        self.finished_at = Some(unix_timestamp_secs());
     }
 
     /// Mark the pipeline as error (non-user error)
     pub fn error(&mut self, error: String) {
         self.status = PipelineStatus::Error;
         self.error_message = Some(error);
-        self.finished_at = Some(
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        self.finished_at = Some(unix_timestamp_secs());
     }
 
     /// Cancel the pipeline
@@ -180,7 +165,7 @@ impl Pipeline {
     /// Get pipeline duration in seconds, if complete
     pub fn duration_secs(&self) -> Option<u64> {
         match (self.started_at, self.finished_at) {
-            (Some(start), Some(end)) => Some(end - start),
+            (Some(start), Some(end)) => Some(end.saturating_sub(start)),
             _ => None,
         }
     }

@@ -1,163 +1,109 @@
 //! GitHub webhook handler.
 
-use crate::config::AppState;
-use crate::pipeline::Pipeline;
-use crate::runner::TaskManager;
-use crate::webhook::{validate_signature, validate_timestamp, WebhookEvent};
-use axum::extract::{State, RawBody, Request};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use crate::AppState;
+use crate::config::PipelineConfig;
+use crate::webhook::{WebhookEvent, validate_signature};
 use axum::Json;
+use axum::body::to_bytes;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use std::sync::Arc;
-use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
+const MAX_WEBHOOK_BODY_BYTES: usize = 5 * 1024 * 1024;
+
 /// Handle incoming GitHub webhook events.
-pub async fn handle_github_webhook(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: RawBody<Vec<u8>>,
-) -> Response {
-    let body = match body.0.await {
-        Ok(b) => b,
-        Err(e) => {
-            warn!("Failed to read webhook body: {}", e);
-            return Response::builder()
-                .status(400)
-                .body(axum::http::Body::from("Failed to read body"))
-                .unwrap();
+pub async fn handle_github_webhook(State(state): State<AppState>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let body = match to_bytes(body, MAX_WEBHOOK_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => {
+            warn!("Failed to read webhook body: {}", error);
+            return (StatusCode::BAD_REQUEST, "Invalid webhook body").into_response();
         }
     };
 
-    // Extract event type and delivery ID from headers
-    let event_type = headers
-        .get("X-GitHub-Event")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
-    let delivery_id = headers
-        .get("X-GitHub-Delivery")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("unknown")
-        .to_string();
+    let event_type = header_value(&headers, "X-GitHub-Event").unwrap_or("unknown");
+    let delivery_id = header_value(&headers, "X-GitHub-Delivery").unwrap_or("unknown");
+    let signature = header_value(&headers, "X-Hub-Signature-256").unwrap_or("");
 
-    // Validate webhook signature
-    let signature = headers
-        .get("x-hub-signature-256")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
-    
-    if let Err(e) = validate_signature(&state.config.github.secret_token, &body, signature) {
-        error!("Invalid webhook signature: {}", e);
-        return Response::builder()
-            .status(401)
-            .body(axum::http::Body::from("Invalid signature"))
-            .unwrap();
+    if let Err(error) = validate_signature(&state.config.github.secret_token, &body, signature) {
+        error!("Invalid webhook signature: {}", error);
+        return (StatusCode::UNAUTHORIZED, "Invalid signature").into_response();
     }
 
-    // Validate timestamp
-    let timestamp = headers
-        .get("X-Hub-Signature-256")
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.split('=').last().unwrap_or(""))
-        .unwrap_or("");
-    if let Err(e) = validate_timestamp(timestamp) {
-        warn!("Invalid webhook timestamp: {}", e);
-        return Response::builder()
-            .status(403)
-            .body(axum::http::Body::from("Invalid timestamp"))
-            .unwrap();
-    }
-
-    // Parse the webhook event
-    let event = match WebhookEvent::parse(&event_type, &delivery_id, &body) {
-        Ok(e) => e,
-        Err(e) => {
-            error!("Failed to parse webhook event: {}", e);
-            return Response::builder()
-                .status(400)
-                .body(axum::http::Body::from("Invalid webhook payload"))
-                .unwrap();
+    let event = match WebhookEvent::parse(event_type, delivery_id, &body) {
+        Ok(event) => event,
+        Err(error) => {
+            warn!("Invalid webhook payload: {}", error);
+            return (StatusCode::BAD_REQUEST, "Invalid webhook payload").into_response();
         }
     };
 
-    // Extract and validate context
-    let repo = extract_repo_name(&event.payload);
-    if let Some(repo_name) = &repo {
-        if !state.config.is_event_allowed(&event_type, repo_name) {
-            info!("Event {} for repo {} is not allowed", event_type, repo_name);
-            return Response::builder()
-                .status(200)
-                .body(axum::http::Body::from("Not processing"))
-                .unwrap();
-        }
-    }
-
-    // Check if we should process this event
-    let should_process = match event_type.as_str() {
-        "push" => event.as_push().is_some(),
-        "pull_request" => {
-            let pr = event.as_pull_request();
-            pr.is_some() && pr.map(|p| p.action)
-                .map(|a| ["opened", "synchronize", "reopened"].contains(&a.as_str()))
-                .unwrap_or(false)
-        }
-        _ => false,
+    let Some(context) = event.extract_context() else {
+        info!("Ignoring unsupported or non-actionable GitHub event {event_type}");
+        return (StatusCode::ACCEPTED, "Event ignored").into_response();
     };
 
-    if !should_process {
-        info!("Ignoring event {} with action {:?}", event_type, event.payload.get("action"));
-        return Response::builder()
-            .status(200)
-            .body(axum::http::Body::from("Not processing"))
-            .unwrap();
+    if !state
+        .config
+        .is_event_allowed(&context.event_type, &context.repository)
+    {
+        info!(
+            "Event {} for repository {} is not allowed",
+            context.event_type, context.repository
+        );
+        return (StatusCode::ACCEPTED, "Event ignored").into_response();
     }
 
-    // Process the webhook and create pipeline
-    match crate::webhook::process_webhook(&state.config, &event) {
-        Ok(Some(pipeline)) => {
-            // Submit the pipeline for execution
-            let task_manager = get_task_manager(&state);
-            task_manager.submit(pipeline).await;
-            
-            Response::builder()
-                .status(202)
-                .header("Content-Type", "application/json")
-                .body(axum::http::Body::from(
-                    serde_json::to_string(&json!({
-                        "status": "accepted",
-                        "pipeline_id": pipeline.id,
-                        "event": event_type,
-                    }))
-                    .unwrap_or_default(),
-                ))
-                .unwrap()
+    let pipeline = match crate::webhook::process_webhook(&state.config, &event) {
+        Ok(Some(pipeline)) => pipeline,
+        Ok(None) => return (StatusCode::ACCEPTED, "Event ignored").into_response(),
+        Err(error) => {
+            warn!("Unable to create pipeline from webhook: {}", error);
+            return (StatusCode::UNPROCESSABLE_ENTITY, "Invalid pipeline event").into_response();
         }
-        Ok(None) => Response::builder()
-            .status(200)
-            .body(axum::http::Body::from("Not processing"))
-            .unwrap(),
-        Err(e) => {
-            error!("Failed to process webhook: {}", e);
-            Response::builder()
-                .status(500)
-                .body(axum::http::Body::from("Internal server error"))
-                .unwrap()
-        }
-    }
+    };
+
+    let pipeline_config = state
+        .config
+        .get_pipeline_config(&pipeline.repo)
+        .cloned()
+        .unwrap_or_else(|| PipelineConfig::for_pipeline(&pipeline));
+
+    let task_manager = state.task_manager.lock().await.clone();
+    let Some(task_manager) = task_manager else {
+        error!("Task manager is unavailable; refusing webhook delivery");
+        return (StatusCode::SERVICE_UNAVAILABLE, "CI runner unavailable").into_response();
+    };
+
+    let pipeline_id = pipeline.id.clone();
+    task_manager.submit(pipeline, pipeline_config).await;
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "accepted",
+            "pipeline_id": pipeline_id,
+            "event": event_type,
+        })),
+    )
+        .into_response()
 }
 
-fn extract_repo_name(payload: &serde_json::Value) -> Option<String> {
-    payload
-        .get("repository")
-        .and_then(|r| r.get("full_name"))
-        .and_then(|n| n.as_str())
-        .map(|s| s.to_string())
+fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|value| value.to_str().ok())
 }
 
-fn get_task_manager(state: &AppState) -> Arc<tokio::sync::Mutex<Vec<()>>> {
-    // In a real implementation, this would be stored in AppState
-    // For now, return a placeholder
-    Arc::new(tokio::sync::Mutex::new(Vec::new()))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_headers_case_insensitively() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-github-event", "push".parse().unwrap());
+        assert_eq!(header_value(&headers, "X-GitHub-Event"), Some("push"));
+    }
 }

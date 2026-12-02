@@ -1,31 +1,14 @@
 //! File-based pipeline storage implementation.
 
 use crate::pipeline::models::*;
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tracing::{debug, error, info};
+use tracing::{debug, error};
 
 /// Storage backend for pipeline data
 pub struct PipelineStorage {
-    base_dir: PathBuf,
     pipelines_dir: PathBuf,
     logs_dir: PathBuf,
-}
-
-/// Index of all pipeline runs for fast lookup
-#[derive(Debug, Serialize, Deserialize)]
-struct PipelineIndex {
-    pipelines: HashMap<String, PipelineMeta>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct PipelineMeta {
-    id: String,
-    repo: String,
-    created_at: u64,
-    status: String,
 }
 
 impl PipelineStorage {
@@ -43,7 +26,6 @@ impl PipelineStorage {
         });
 
         Self {
-            base_dir: base_dir.to_path_buf(),
             pipelines_dir,
             logs_dir,
         }
@@ -51,8 +33,15 @@ impl PipelineStorage {
 
     /// Save a pipeline to disk
     pub fn save_pipeline(&self, pipeline: &Pipeline) {
+        if !valid_pipeline_id(&pipeline.id) {
+            error!("Refusing to save pipeline with invalid ID");
+            return;
+        }
         let path = self.pipeline_path(&pipeline.id);
-        if let Err(e) = fs::write(&path, serde_json::to_string_pretty(pipeline).unwrap_or_default()) {
+        if let Err(e) = fs::write(
+            &path,
+            serde_json::to_string_pretty(pipeline).unwrap_or_default(),
+        ) {
             error!("Failed to save pipeline {}: {}", pipeline.id, e);
         } else {
             debug!("Saved pipeline {}", pipeline.id);
@@ -74,6 +63,9 @@ impl PipelineStorage {
 
     /// Get a pipeline by ID
     pub fn get_pipeline(&self, id: &str) -> Option<Pipeline> {
+        if !valid_pipeline_id(id) {
+            return None;
+        }
         let path = self.pipeline_path(id);
         if !path.exists() {
             return None;
@@ -104,20 +96,25 @@ impl PipelineStorage {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && path.extension().map_or(false, |ext| ext == "json") {
-                if let Some(pipeline) = self.get_pipeline(path.file_stem().unwrap().to_str().unwrap_or("")) {
-                    pipelines.push(pipeline);
-                }
+            if path.is_file()
+                && path.extension().is_some_and(|ext| ext == "json")
+                && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+                && let Some(pipeline) = self.get_pipeline(id)
+            {
+                pipelines.push(pipeline);
             }
         }
 
         // Sort by created_at descending
-        pipelines.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        pipelines.sort_by_key(|pipeline| std::cmp::Reverse(pipeline.created_at));
         pipelines
     }
 
     /// Get pipeline logs (stdout/stderr from step execution)
     pub fn get_pipeline_logs(&self, pipeline_id: &str) -> Vec<String> {
+        if !valid_pipeline_id(pipeline_id) {
+            return Vec::new();
+        }
         let log_dir = self.logs_dir.join(pipeline_id);
         let mut logs = Vec::new();
 
@@ -130,12 +127,17 @@ impl PipelineStorage {
             Err(_) => return logs,
         };
 
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().map_or(false, |ext| ext == "log") {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    logs.push(content);
-                }
+        let mut paths = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .collect::<Vec<_>>();
+        paths.sort();
+        for path in paths {
+            if path.is_file()
+                && path.extension().is_some_and(|ext| ext == "log")
+                && let Ok(content) = fs::read_to_string(&path)
+            {
+                logs.push(content);
             }
         }
 
@@ -161,9 +163,9 @@ impl PipelineStorage {
     pub fn cleanup(&self, max_age_days: u64) -> usize {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
-        let cutoff = now - (max_age_days * 86400);
+        let cutoff = now.saturating_sub(max_age_days.saturating_mul(86400));
         let mut cleaned = 0;
 
         let entries = match fs::read_dir(&self.pipelines_dir) {
@@ -173,15 +175,17 @@ impl PipelineStorage {
 
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() {
-                if let Some(pipeline) = self.get_pipeline(path.file_stem().unwrap().to_str().unwrap_or("")) {
-                    if pipeline.finished_at.map_or(false, |t| t < cutoff) {
-                        if let Err(e) = fs::remove_file(&path) {
-                            error!("Failed to remove old pipeline {}: {}", pipeline.id, e);
-                        } else {
-                            cleaned += 1;
-                        }
-                    }
+            if path.is_file()
+                && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+                && let Some(pipeline) = self.get_pipeline(id)
+                && pipeline
+                    .finished_at
+                    .is_some_and(|finished| finished < cutoff)
+            {
+                if let Err(error) = fs::remove_file(&path) {
+                    error!("Failed to remove old pipeline {}: {}", pipeline.id, error);
+                } else {
+                    cleaned += 1;
                 }
             }
         }
@@ -192,4 +196,12 @@ impl PipelineStorage {
     fn pipeline_path(&self, id: &str) -> PathBuf {
         self.pipelines_dir.join(format!("{}.json", id))
     }
+}
+
+fn valid_pipeline_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
